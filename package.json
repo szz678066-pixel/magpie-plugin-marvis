@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-marvis",
-  "version": "1.0.17",
+  "version": "1.0.18",
   "description": "腾讯 Marvis（马维斯）Magpie 供应商插件：QQ/微信独立 Chrome 登录、自动续期、纯 JS uskey/qimei36 设备证明与令牌钱包查询",
   "type": "module",
   "main": "./index.mjs",

@@ -27,11 +27,12 @@ const OAUTH_REDIRECT = `${BASE}/marvis_client_login/marvis_oauth`;
 const QQ_APP_ID = "1903794758";
 const WX_APP_ID = "wxb650708317d56f88";
 const BUSINESS_ID = "marvis_client";
+const CLIENT_VERSION = "1.60.3800.870";
+// 官方 Marvis Electron 客户端 UA，版本号与 CLIENT_VERSION 严格一致，不再用 Python OpenAI SDK 的 UA
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
-  "Marvis/1.60.3400.35 Chrome/152.0.7977.130 Electron/44.7.0 Safari/537.36";
-const LLM_UA = "AsyncOpenAI/Python 2.32.0";
-const CLIENT_VERSION = "1.60.3800.870";
+  `Marvis/${CLIENT_VERSION} Chrome/152.0.7977.130 Electron/44.7.0 Safari/537.36`;
+const LLM_UA = BROWSER_UA;
 const CLIENT_PLATFORM_VERSION = "1.60.3800.108";
 const QIMEI_HTTP_UA = BROWSER_UA;
 const ACCESS_KEY_B64 = "ZnB6a2VUbGNHTFZQMzdxaU9XZDI5TXlhT3FhSll4TWk=";
@@ -574,10 +575,12 @@ function parseProtoFields(plaintext) {
 
 let qimeiFetchOverride = null;
 let qimeiValueForTest = null;
-// 上游自 12-23 起要求 qimei36 刚申请立即用：推理请求每次实时向 snowflake 申请全新 qimei36，不复用缓存。
-const qimeiCache = new Map(); // 兼容 _internal 导出保留，不再用于推理复用
+// 设备身份按账号固定，qimei36 是该设备的稳定身份标识，同一台设备不应每次请求都向 snowflake 重申请。
+// 实测同一台设备反复申请返回的 qimei 前缀相同，但频繁重申请会导致 uskey 签名参数与票据状态不一致触发风控。
+// 因此默认按账号缓存复用 qimei36（TTL 24h），仅在显式 forceFresh:true 或缓存过期时重新申请。
+const qimeiCache = new Map();
 const qimeiInflight = new Map();
-const QIMEI_TTL_MS = 0;
+const QIMEI_TTL_MS = 24 * 60 * 60_000;
 function qimeiKeyFor(guid, openid = "") {
   const g = String(guid || "").trim().toLowerCase();
   if (g) return `g:${g}`;
@@ -586,16 +589,17 @@ function qimeiKeyFor(guid, openid = "") {
 }
 async function requestQimei36(guid, signal, openid = "", opts = {}) {
   if (qimeiValueForTest) return qimeiValueForTest;
-  // forceFresh 默认开启：任何推理请求都必须新发一次 snowflake 申请。
-  // 仅当调用方显式传 { forceFresh: false } 时才允许短 TTL 读取缓存（默认 TTL=0 也不命中）。
-  const forceFresh = opts?.forceFresh !== false;
+  const forceFresh = opts?.forceFresh === true;
   const ck = qimeiKeyFor(guid, openid);
   if (!forceFresh && ck) {
     const hit = qimeiCache.get(ck);
     if (hit && QIMEI_TTL_MS > 0 && Date.now() - hit.at < QIMEI_TTL_MS) return hit.qimei36;
     if (qimeiInflight.has(ck)) return qimeiInflight.get(ck);
   }
-  const task = requestQimei36Remote(guid, signal, openid).catch((e) => {
+  const task = requestQimei36Remote(guid, signal, openid).then((q) => {
+    if (ck && q) qimeiCache.set(ck, { qimei36: q, at: Date.now() });
+    return q;
+  }).catch((e) => {
     console.debug(`[marvis] qimei36 request failed: ${e?.message || e}`);
     throw new Error(`Marvis qimei36 实时申请失败（不发随机 uskey）`);
   }).finally(() => {
@@ -729,8 +733,8 @@ async function llmHeaders(a, model, signal) {
     `nonce=${nonce}`,
     `originOpenID=${f.openid}`,
   ].join("&");
-  // 每次请求都实时申请全新 qimei36 并现签 uskey；出票失败直接抛错，绝不发随机票撞风控。
-  const qimei36 = await requestQimei36(f.guid, signal, f.openid, { forceFresh: true });
+  // 设备身份与 qimei36 按账号固定并缓存复用，uskey 每次现签（含新时间戳/nonce），绝不每次换设备。
+  const qimei36 = await requestQimei36(f.guid, signal, f.openid, { forceFresh: false });
   if (!/^[0-9a-f]{36}$/i.test(qimei36)) throw new Error("Marvis qimei36 申请结果非法");
   // 用本账号持久化的真实设备身份替换 TLV 里写死的假指纹，避免被上游检测为异常设备
   const device = deviceProfileFor(f.guid, f.openid);
@@ -756,17 +760,7 @@ async function llmHeaders(a, model, signal) {
     "Accept-Encoding": "gzip, deflate, br",
     "Content-Type": "application/json",
     "User-Agent": LLM_UA,
-    "X-Stainless-Lang": "python",
-    "X-Stainless-Package-Version": "2.32.0",
-    "X-Stainless-OS": "Windows",
-    "X-Stainless-Arch": "other:amd64",
-    "X-Stainless-Runtime": "CPython",
-    "X-Stainless-Runtime-Version": "3.11.9",
-    "X-Stainless-Async": "async:asyncio",
-    "X-Stainless-Raw-Response": "true",
-    "X-Stainless-Read-Timeout": "600.0",
-    "X-Stainless-Retry-Count": "0",
-    Authorization: "Bearer placeholder",
+    Authorization: `Bearer ${f.access}`,
     "Ual-Access-Openid": f.openid,
     "Ual-Access-Access-Token": f.access,
     "Ual-Access-Login-Type": "6",
@@ -2270,8 +2264,9 @@ export default function MarvisPlugin(input = {}) {
       }
     }
 
-    // 非风控的 403 / 5xx 偶发失败：不写 4100404 冷却，换新 qimei36 票据快速重试一次（1.5s 退避），仍失败再返回带原因标签的 503
-    if (infoRes.codeNum !== 4100404 && (infoRes.status === 403 || infoRes.status >= 500) && !isRiskBlock(infoRes.status, infoRes.codeNum, infoRes.text)) {
+    // 非风控的偶发网络/5xx 失败换新票重试一次；但 4100406（非法请求/内容安全拦截）绝不换票重试，
+    // 频繁换票本身会加重风控，直接交给后面的短退避冷却。
+    if (infoRes.codeNum !== 4100404 && infoRes.codeNum !== 4100406 && (infoRes.status === 403 || infoRes.status >= 500) && !isRiskBlock(infoRes.status, infoRes.codeNum, infoRes.text)) {
       clearRiskCooldown(account);
       await sleep(1500);
       try {
