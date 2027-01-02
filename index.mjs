@@ -334,37 +334,19 @@ function mintUskey(qimei36, busInfo, opts = {}) {
   randomBytes(8).copy(tlv, 114);
   buildWeekJson(sec).copy(tlv, 189);
 
-  // 用真实设备身份替换 TLV 里写死的假指纹：假 GUID / 假 qimei / 假 CPU 名都会被上游检测到
+  // 按精确字节偏移定长写入真实设备身份，绝不改变 TLV 长度或后续字段位置。
+  // 47/152 两处 18 字节 qimei 槽已在上方由 qb.copy 覆盖；剩余写死的假槽为：
+  //   - 偏移 174（长度前缀 0009 在 172-173，9 字节）：写死的机型名 "TX Gaming"
+  //   - 偏移 304（长度前缀 0010 在 302-303，16 字节）：写死的空串 MD5 d41d8cd98f00b204e9800998ecf8427e
   const dev = opts.device;
   if (dev) {
-    // 替换假 GUID（"123456789abcdef012345673000deadbeef"，18 字节）为真实 devGuid
-    const fakeGuid = Buffer.from("123456789abcdef012345673000deadbeef", "ascii");
-    const realGuid = Buffer.from(String(dev.devGuid || "").toUpperCase(), "ascii");
-    if (realGuid.length === fakeGuid.length) {
-      let idx = tlv.indexOf(fakeGuid);
-      while (idx !== -1) {
-        realGuid.copy(tlv, idx);
-        idx = tlv.indexOf(fakeGuid, idx + 1);
-      }
-    }
-    // 替换假 qimei（"d41d8cd98f00b204e9800998ecf8427e"，MD5 of empty string）为真实 qimei36
-    // 注意：qimei36 已经在 offset 47 和 152 写入了，但 TLV 模板里可能还有残留的假值
-    const fakeQimei = Buffer.from("d41d8cd98f00b204e9800998ecf8427e", "ascii");
-    let qidx = tlv.indexOf(fakeQimei);
-    while (qidx !== -1) {
-      qb.copy(tlv, qidx);
-      qidx = tlv.indexOf(fakeQimei, qidx + 1);
-    }
-    // 替换假 CPU 名（"Programming" = 5047616d696e67）为真实 CPU 名
-    const fakeCpu = Buffer.from("Programming", "ascii");
-    const realCpu = Buffer.from(String(dev.cpu || ""), "ascii");
-    if (realCpu.length <= fakeCpu.length) {
-      let cidx = tlv.indexOf(fakeCpu);
-      while (cidx !== -1) {
-        realCpu.copy(tlv, cidx);
-        cidx = tlv.indexOf(fakeCpu, cidx + 1);
-      }
-    }
+    // 1) 9 字节机型/主机标识槽（偏移 174）：用账号稳定的 "DESKTOP-X"（8+1=9 字节定长）
+    const alphabet = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const ch = alphabet[parseInt(String(dev.devGuid || "0").slice(0, 2), 16) % alphabet.length];
+    const hostTag = Buffer.from("DESKTOP-" + ch, "ascii");
+    if (hostTag.length === 9) hostTag.copy(tlv, 174);
+    // 2) 16 字节设备标识槽（偏移 304）：用真实 qimei36 前 16 字节原始字节覆盖空串 MD5，保持与设备票据一致
+    qb.subarray(0, 16).copy(tlv, 304);
   }
 
   const head = randomBytes(8);
