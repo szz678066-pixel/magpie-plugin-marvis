@@ -14,6 +14,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID, createCipheriv, createDecipheriv, createPublicKey } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { launchChromeWindow, runChromeLogin, findChromeExe } from "./chrome-login.mjs";
 
 const PROVIDER_ID = "marvis";
@@ -118,6 +119,126 @@ function macForGuid(guid) {
   // 本地管理位 0x02，单播位 0x00
   hex = ((parseInt(hex.slice(0, 2), 16) & 0xfc) | 0x02).toString(16).padStart(2, "0") + hex.slice(2);
   return hex;
+}
+
+// ── 按账号持久化的设备身份（防风控）──────────────────────────────────────────
+// 上游风控按「同一账号背后的设备是否稳定」判定。此前每次申请 qimei36 都随机生成
+// MAC / 设备 GUID，等于同一账号每次请求换一台设备，是最容易被判异常的特征。
+// 这里把每个账号的设备信息一次性生成并落盘到 <dataRoot>/devices/<key>.json，
+// 之后始终复用同一套；硬件字段优先读本机真实值，读不到才用持久化的随机值。
+const DEVICE_PROFILE_VERSION = 2;
+function devicesDir() {
+  const dir = path.join(ensureDataDir(), "devices");
+  try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+  return dir;
+}
+function deviceProfilePath(key) {
+  return path.join(devicesDir(), `${key}.json`);
+}
+function deviceKeyOf(guid, openid = "") {
+  const g = String(guid || "").trim().toLowerCase();
+  if (g) return "g_" + createHash("sha256").update(g, "utf8").digest("hex").slice(0, 24);
+  const o = String(openid || "").trim();
+  return o ? "o_" + createHash("sha256").update(o, "utf8").digest("hex").slice(0, 24) : "default";
+}
+// 用真实 CPU / 系统版本替换此前所有安装者共用的写死占位串。不读取磁盘序列号等主机硬件标识。
+let __hostFactsCache = null;
+function hostFacts() {
+  if (__hostFactsCache) return __hostFactsCache;
+  const facts = { cpu: "Intel(R) Core(TM) i7-9700 CPU @ 3.00GHz", osBuild: "26300" };
+  try {
+    if (process.platform === "win32") {
+      // 新版 Windows 已移除 wmic，优先用 PowerShell CIM；两者都带短超时，失败则退回默认值
+      const ps = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        "(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)"],
+        { encoding: "utf8", timeout: 5000 });
+      let name = String(ps?.stdout || "").trim();
+      if (!name) {
+        const out = String(spawnSync("cmd.exe", ["/d", "/c", "wmic cpu get Name /value 2>nul"], { encoding: "utf8", timeout: 4000 }).stdout || "");
+        const m = out.match(/Name=(.+)/);
+        if (m) name = m[1].trim();
+      }
+      if (name) facts.cpu = name;
+    }
+  } catch {}
+  try {
+    const ver = os.release().split(".").map((x) => parseInt(x, 10) || 0);
+    if (ver.length >= 3) facts.osBuild = String(ver[2]);
+  } catch {}
+  __hostFactsCache = facts;
+  return facts;
+}
+function loadDeviceProfile(key) {
+  try {
+    const rec = JSON.parse(fs.readFileSync(deviceProfilePath(key), "utf8"));
+    if (rec && rec.v === DEVICE_PROFILE_VERSION && rec.mac && rec.devGuid && rec.diskId) return rec;
+  } catch {}
+  return null;
+}
+function buildDeviceProfile(key, guid) {
+  const facts = hostFacts();
+  const mac = macForGuid(guid || key);
+  const devGuid = createHash("md5").update("marvis-device-v2:" + key + ":" + mac, "ascii").digest("hex").toUpperCase();
+  // 磁盘标识：账号派生的稳定值。不读取本机真实序列号，避免把主机硬件标识发给上游。
+  const diskId = createHash("md5").update("marvis-disk-v2:" + key, "ascii").digest("hex");
+  return {
+    v: DEVICE_PROFILE_VERSION,
+    mac,
+    devGuid,
+    diskId,
+    cpu: facts.cpu,
+    osBuild: facts.osBuild,
+    createdAt: Date.now(),
+  };
+}
+function saveDeviceProfile(key, rec) {
+  try {
+    const file = deviceProfilePath(key);
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(rec), "utf8");
+    fs.renameSync(tmp, file);
+  } catch {}
+}
+/** 返回该账号稳定的设备身份；首次调用时生成并落盘。 */
+function deviceProfileFor(guid, openid = "") {
+  const key = deviceKeyOf(guid, openid);
+  let rec = loadDeviceProfile(key);
+  if (!rec) {
+    rec = buildDeviceProfile(key, guid);
+    saveDeviceProfile(key, rec);
+  }
+  return rec;
+}
+
+// ── 账号级串行闸：同一账号同一时刻只发一条上游请求，两条之间至少间隔 MIN_GAP ──
+// 多个客户端（Orca 多个 bot、Claude Code、测试按钮）共用同一账号时，并发突发是最容易
+// 触发上游限流/风控的行为。这里按账号排队；排队超时则返回可重试的 503，不无限堆积。
+const ACCOUNT_MIN_GAP_MS = Number(process.env.MARVIS_ACCOUNT_MIN_GAP_MS || 1500);
+const ACCOUNT_QUEUE_WAIT_MS = Number(process.env.MARVIS_ACCOUNT_QUEUE_WAIT_MS || 60_000);
+const accountChains = new Map(); // key -> Promise（上一条请求的尾巴）
+const accountLastSentAt = new Map(); // key -> 最近一次真正发出的时间戳
+const gateKeyOf = (cred) => {
+  const f = accountFields(cred);
+  return f.openid || f.guid || "default";
+};
+function withAccountGate(key, fn) {
+  const enqueuedAt = Date.now();
+  const prev = accountChains.get(key) || Promise.resolve();
+  const run = prev.then(async () => {
+    // 真正轮到自己时才检查：排队总时长是否已超过上限
+    if (Date.now() - enqueuedAt > ACCOUNT_QUEUE_WAIT_MS) {
+      throw Object.assign(new Error("queue timeout"), { queueTimeout: true });
+    }
+    const waitGap = ACCOUNT_MIN_GAP_MS - (Date.now() - (accountLastSentAt.get(key) || 0));
+    if (waitGap > 0) await sleep(waitGap);
+    accountLastSentAt.set(key, Date.now());
+    return fn();
+  });
+  // 链上只保留「已消化错误」的尾巴，避免一条失败卡死后续所有请求
+  const tail = run.catch(() => {});
+  accountChains.set(key, tail);
+  tail.finally(() => { if (accountChains.get(key) === tail) accountChains.delete(key); });
+  return run;
 }
 
 // ── 纯 JS uskey（504 字符自定义 base64）──────────────────────────────────────
@@ -434,7 +555,7 @@ async function requestQimei36(guid, signal, openid = "", opts = {}) {
     if (hit && QIMEI_TTL_MS > 0 && Date.now() - hit.at < QIMEI_TTL_MS) return hit.qimei36;
     if (qimeiInflight.has(ck)) return qimeiInflight.get(ck);
   }
-  const task = requestQimei36Remote(guid, signal).catch((e) => {
+  const task = requestQimei36Remote(guid, signal, openid).catch((e) => {
     console.debug(`[marvis] qimei36 request failed: ${e?.message || e}`);
     throw new Error(`Marvis qimei36 实时申请失败（不发随机 uskey）`);
   }).finally(() => {
@@ -443,10 +564,12 @@ async function requestQimei36(guid, signal, openid = "", opts = {}) {
   if (ck) qimeiInflight.set(ck, task);
   return task;
 }
-async function requestQimei36Remote(guid, signal) {
-  // 每次新申请使用独立本地管理 MAC，确保 snowflake 返回全新 qimei36（同 MAC 会被设备指纹服务去重）。
-  const macHex = randomLocalMac();
-  const devGuid = createHash("md5").update("qimei-experimental-mac-v1:" + macHex, "ascii").digest("hex").toUpperCase();
+async function requestQimei36Remote(guid, signal, openid = "") {
+  // 设备身份按账号固定：同一账号始终以同一台「设备」申请票据，不再每次随机换设备。
+  const dev = deviceProfileFor(guid, openid);
+  const macHex = dev.mac;
+  const devGuid = dev.devGuid;
+  const diskId = dev.diskId;
   const nowNs = BigInt(Date.now()) * 1000000n + (process.hrtime.bigint() % 1000000n);
   const timestampMs = Number(nowNs / 1000000n);
   const ticks100ns = nowNs / 100n;
@@ -454,15 +577,15 @@ async function requestQimei36Remote(guid, signal) {
 
   const header = {
     1: 1, 2: Buffer.from(tsStr), 3: 3, 4: Buffer.from("0WIN06Y06DKV1IUQ"), 5: Buffer.from("5.1.4.2"),
-    6: Buffer.from(CLIENT_VERSION), 7: Buffer.from("Windows 11 Home,level 26300"), 8: Buffer.from(devGuid),
+    6: Buffer.from(CLIENT_VERSION), 7: Buffer.from("Windows 11 Home,level " + dev.osBuild), 8: Buffer.from(devGuid),
     9: Buffer.alloc(0), 10: Buffer.from("00000000000000000000000000000000"), 11: Buffer.from("Marvis.exe"),
     12: Buffer.from("net_0"), 13: 1,
   };
   const device = {
-    20: Buffer.from(macHex), 24: Buffer.from("Intel(R) Core(TM) i7-9700 CPU @ 3.00GHz"),
+    20: Buffer.from(macHex), 24: Buffer.from(dev.cpu),
     25: Buffer.from("BFEBFBFF000906ED"), 32: Buffer.from(devGuid), 42: Buffer.from(`Synthetic Ethernet Adapter,6,${macHex};`),
     49: 0, 53: 0, 54: Buffer.from('{"C:":"0_1234abcd_0"}'), 55: Buffer.from('{"0":"Synthetic SSD"}'),
-    56: Buffer.from("{0123456789abcdef0123456789a}"), 57: Buffer.from("C:#{0123456789abcdef0123456789a}#0"),
+    56: Buffer.from(`{${diskId}}`), 57: Buffer.from(`C:#{${diskId}}#0`),
   };
   const innerKey = FALLBACK_INNER_KEY;
   const key = randomBytes(16), iv = randomBytes(16), nonce = randomBytes(8);
@@ -636,6 +759,54 @@ function withObjectType(params) {
   if (!params || typeof params !== "object") return params;
   return params.type === "object" ? params : { ...params, type: "object" };
 }
+// ── 上游拉黑的身份句改写（只作用于 messages[] 里 role:"system" 的内容）──
+// 依据：Gitee superme123/deepseek-harness-codearts src/marvis-identity.ts（2026-11-16 真机 39 次实发）。
+// 上游准入扫描只看 messages[] 内的 system 块，命中下列身份句即回 403 / 4100406「非法请求」。
+// assistant / user 正文实测不拦，改它只会破坏历史回读证据。
+// ⚠️ 顶层 system 字段是「收下但不看」（实测整段系统提示词被静默丢弃），绝不能把 system 搬过去。
+const MARVIS_BLOCKED_IDENTITY_REWRITES = [
+  // 顺序有意义：越具体越靠前。
+  {
+    find: /You\s+are\s+Claude\s+Code(?!['’]s)/gi,
+    replace: "You are an interactive CLI coding agent",
+  },
+  {
+    find: /You\s+are\s+an?\s+AI\s+agent\s+powered\s+by\s+DeepSeek\s+Harness/gi,
+    replace: "You are an AI agent for coding work",
+  },
+  {
+    // 只换身份句本体：前瞻不消费字符，句末的同位语/硬约束原样保留。
+    find: /You\s+are\s+an?\s+AI\s+coding\s+assistant(?=\s*(?:,|[.:;!?。！？；]|$))/gi,
+    replace: "You are an AI agent for coding work",
+  },
+  {
+    find: /You\s+are\s+Claude(?!['’]s)(?!\s*Code)/gi,
+    replace: "You are an AI assistant",
+  },
+  // ── 以下为 Orca / 其他客户端的身份句（上游同样会拒绝，2026-01-02 实测 4100406）──
+  // 只改写「You are <名称/角色>」这一句的主语身份，句子的其余约束与能力描述原样保留。
+  {
+    // "You are ZCode, a bot that runs in Orca." / "You are <Name>, an agent ..."
+    find: /You\s+are\s+[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3}\s*,\s*a\s+bot\s+that\s+runs\s+in\s+[A-Za-z0-9_.-]+/gi,
+    replace: "You are an AI assistant",
+  },
+  {
+    // "You are an agent working with the user toward their goals"
+    find: /You\s+are\s+an?\s+(?:agent|interactive\s+agent|coding\s+agent)(?=\s*(?:,|[.:;!?。！？；]|\s+(?:that|which|who|working|powered|running|for)\b))/gi,
+    replace: "You are an AI assistant",
+  },
+  {
+    // "You are a coordinator" / "You are a bot that runs in ..."
+    find: /You\s+are\s+a\s+(?:coordinator|bot|subagent|worker|reviewer|implementation\s+agent|orchestrator)(?=\s*(?:,|[.:;!?。！？；]|\s+(?:that|which|who|for|working|running)\b))/gi,
+    replace: "You are an AI assistant",
+  },
+];
+function rewriteBlockedIdentities(text) {
+  let out = String(text ?? "");
+  for (const rule of MARVIS_BLOCKED_IDENTITY_REWRITES) out = out.replace(rule.find, rule.replace);
+  return out;
+}
+
 function sanitizeChatBody(body) {
   const out = { ...(body || {}) };
   out.model = canonicalModelId(out.model);
@@ -682,7 +853,7 @@ function sanitizeChatBody(body) {
       rest.push(m);
     }
     const finalMsgs = [];
-    if (leadSys.length) finalMsgs.push({ role: "system", content: stripControlChars(leadSys.join("\n\n")).trim() });
+    if (leadSys.length) finalMsgs.push({ role: "system", content: rewriteBlockedIdentities(stripControlChars(leadSys.join("\n\n")).trim()) });
     finalMsgs.push(...rest);
     out.messages = finalMsgs;
   }
@@ -1902,6 +2073,15 @@ export default function MarvisPlugin(input = {}) {
   }
 
   async function chatFetch(cred, init, signal) {
+    return withAccountGate(gateKeyOf(cred), () => chatFetchInner(cred, init, signal)).catch((e) => {
+      if (e?.queueTimeout) {
+        return safeGate503({ "retry-after": "5" }, "同账号排队超时，请稍后重试");
+      }
+      throw e;
+    });
+  }
+
+  async function chatFetchInner(cred, init, signal) {
     const bodyRaw = init?.body;
     let bodyObj = {};
     try {
@@ -1916,7 +2096,7 @@ export default function MarvisPlugin(input = {}) {
     // 设备/出口级 4100404 冷却期内直接本地返回安全 503，不打上游
     const cd = activeRiskCooldown(cred);
     if (cd) {
-      console.debug(`[marvis] local risk cooldown active, remaining ${Math.round(cd.remainingMs / 1000)}s`);
+      console.error(`[marvis] local risk cooldown active, remaining ${Math.round(cd.remainingMs / 1000)}s`);
       return safeGate503({ "retry-after": String(retryAfterFromMs(cd.remainingMs)) }, `账号处于风控冷却期（剩余 ${Math.round(cd.remainingMs / 60000)} 分钟）`);
     }
 
@@ -1952,7 +2132,7 @@ export default function MarvisPlugin(input = {}) {
       ({ res } = await sendFresh(account));
     } catch (e) {
       if (signal?.aborted || e?.name === "AbortError") return jsonError(499, "aborted", "请求已取消", { "x-magpie-sign-in": "kept" });
-      console.debug(`[marvis] chat request local/network error after retry: ${e?.message || e}`);
+      console.error(`[marvis] chat request local/network error after retry: name=${e?.name||""} code=${e?.code||""} message=${e?.message||e}`);
       return safeGate503({ "retry-after": "10" }, `票据申请/网络连接失败: ${String(e?.message || "网络异常").slice(0, 40)}`);
     }
 
@@ -1971,7 +2151,7 @@ export default function MarvisPlugin(input = {}) {
           try { ({ res } = await sendFresh(account)); }
           catch (e) {
             if (signal?.aborted || e?.name === "AbortError") return jsonError(499, "aborted", "请求已取消", { "x-magpie-sign-in": "kept" });
-            console.debug(`[marvis] post-refresh resend error: ${e?.message || e}`);
+            console.error(`[marvis] post-refresh resend error: name=${e?.name||""} code=${e?.code||""} message=${e?.message||e}`);
             return safeGate503({ "retry-after": "10" }, `续期后重发网络失败: ${String(e?.message || "").slice(0, 30)}`);
           }
           if (res.status >= 200 && res.status < 300) {
@@ -2256,4 +2436,6 @@ export const _internal = {
   riskCooldowns,
   _riskCooldown: { recordRiskCooldown, clearRiskCooldown, activeRiskCooldown },
   qimeiCache, llmExtModes,
+  // 1.0.13：设备身份持久化与账号串行闸的测试钩子
+  deviceProfileFor, withAccountGate, rewriteBlockedIdentities,
 };
