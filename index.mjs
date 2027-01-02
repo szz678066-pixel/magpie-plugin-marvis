@@ -171,21 +171,28 @@ function hostFacts() {
 function loadDeviceProfile(key) {
   try {
     const rec = JSON.parse(fs.readFileSync(deviceProfilePath(key), "utf8"));
-    if (rec && rec.v === DEVICE_PROFILE_VERSION && rec.mac && rec.devGuid && rec.diskId) return rec;
+    if (rec && rec.v === DEVICE_PROFILE_VERSION && rec.mac && rec.devGuid && rec.diskId && rec.nicName && rec.diskName) return rec;
   } catch {}
   return null;
 }
+const NIC_POOL = ["Realtek PCIe GbE Family Controller", "Intel(R) Ethernet Connection I219-V", "Intel(R) Wi-Fi 6 AX200 160MHz"];
+const DISK_POOL = ["Samsung SSD 970 EVO Plus 500GB", "WDC WD10EZEX-08WN4A0", "KINGSTON SA400S37480G"];
 function buildDeviceProfile(key, guid) {
   const facts = hostFacts();
   const mac = macForGuid(guid || key);
   const devGuid = createHash("md5").update("marvis-device-v2:" + key + ":" + mac, "ascii").digest("hex").toUpperCase();
   // 磁盘标识：账号派生的稳定值。不读取本机真实序列号，避免把主机硬件标识发给上游。
   const diskId = createHash("md5").update("marvis-disk-v2:" + key, "ascii").digest("hex");
+  // 网卡 / 硬盘型号：按账号派生一个普通常见型号并固定，绝不再用「Synthetic」合成设备名
+  const nicName = NIC_POOL[parseInt(diskId.slice(0, 2), 16) % NIC_POOL.length];
+  const diskName = DISK_POOL[parseInt(diskId.slice(2, 4), 16) % DISK_POOL.length];
   return {
     v: DEVICE_PROFILE_VERSION,
     mac,
     devGuid,
     diskId,
+    nicName,
+    diskName,
     cpu: facts.cpu,
     osBuild: facts.osBuild,
     createdAt: Date.now(),
@@ -583,8 +590,8 @@ async function requestQimei36Remote(guid, signal, openid = "") {
   };
   const device = {
     20: Buffer.from(macHex), 24: Buffer.from(dev.cpu),
-    25: Buffer.from("BFEBFBFF000906ED"), 32: Buffer.from(devGuid), 42: Buffer.from(`Synthetic Ethernet Adapter,6,${macHex};`),
-    49: 0, 53: 0, 54: Buffer.from('{"C:":"0_1234abcd_0"}'), 55: Buffer.from('{"0":"Synthetic SSD"}'),
+    25: Buffer.from("BFEBFBFF000906ED"), 32: Buffer.from(devGuid), 42: Buffer.from(`${dev.nicName},6,${macHex};`),
+    49: 0, 53: 0, 54: Buffer.from('{"C:":"0_1234abcd_0"}'), 55: Buffer.from(JSON.stringify({ "0": dev.diskName })),
     56: Buffer.from(`{${diskId}}`), 57: Buffer.from(`C:#{${diskId}}#0`),
   };
   const innerKey = FALLBACK_INNER_KEY;
@@ -786,8 +793,29 @@ const MARVIS_BLOCKED_IDENTITY_REWRITES = [
   // ── 以下为 Orca / 其他客户端的身份句（上游同样会拒绝，2026-01-02 实测 4100406）──
   // 只改写「You are <名称/角色>」这一句的主语身份，句子的其余约束与能力描述原样保留。
   {
-    // "You are ZCode, a bot that runs in Orca." / "You are <Name>, an agent ..."
+    // "You are ZCode, a bot that runs in Orca." / "You are <Name>, an agent ..."（大写开头）
     find: /You\s+are\s+[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*){0,3}\s*,\s*a\s+bot\s+that\s+runs\s+in\s+[A-Za-z0-9_.-]+/gi,
+    replace: "You are an AI assistant",
+  },
+  {
+    // "You are dsh-research, a bot that runs in Orca." / "You are kimi code-dev, ..."（小写开头 bot 名）
+    find: /You\s+are\s+[a-z][a-z0-9_.-]*(?:\s+[a-z][a-z0-9_.-]*){0,3}\s*,\s*a\s+bot\s+that\s+runs\s+in\s+[A-Za-z0-9_.-]+/gi,
+    replace: "You are an AI assistant",
+  },
+  {
+    // "You are <name>, an agent..." / "You are <name>, a coding assistant..."（任意大小写开头的名字）
+    find: /You\s+are\s+[A-Za-z][A-Za-z0-9_.-]*(?:\s+[A-Za-z][A-Za-z0-9_.-]*){0,3}\s*,\s*(?:an?\s+)?(?:agent|assistant|bot|coding\s+assistant|coding\s+agent|implementation\s+agent|orchestrator|worker|reviewer|subagent)\b/gi,
+    replace: "You are an AI assistant",
+  },
+  {
+    // "You are <BotName>." 独立身份句：仅限专有名字（大写开头，或含连字符/数字的小写名如 dsh-research），
+    // 绝不匹配 "You are a helpful assistant." 这类普通陈述句。
+    find: /You\s+are\s+(?:[A-Z][A-Za-z0-9_.]*|[a-z][a-z0-9_.]*-[a-z0-9-]*)(?:\s+[A-Z][A-Za-z0-9_.]*|(?<!\s)\b[a-z0-9_.-]*-[a-z0-9-]*){0,2}\s*[.](?!\S)/g,
+    replace: "You are an AI assistant.",
+  },
+  {
+    // "You are Codex, an AI coding agent." / "You are Codex, a coding agent"（逗号后紧跟 AI/coding/agent 角色描述）
+    find: /You\s+are\s+[A-Za-z][A-Za-z0-9_.-]*(?:\s+[A-Za-z0-9_.-]+){0,2}\s*,\s+(?:an?\s+)?(?:AI\s+)?(?:coding\s+)?(?:agent|assistant|bot|reviewer|worker)\b/g,
     replace: "You are an AI assistant",
   },
   {
