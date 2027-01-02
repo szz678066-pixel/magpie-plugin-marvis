@@ -875,6 +875,14 @@ function safeGate503(extraHeaders = {}, diag = null) {
     ? JSON.stringify({ error: { ...JSON.parse(SAFE_503_BODY).error, message: msg } })
     : SAFE_503_BODY;
   try { console.error(`[marvis] safe503 reason=${tag || "unspecified"}`); } catch {}
+  // 写入独立诊断文件，便于事后排查：只记时间戳、原因标签、额外头，不写凭据
+  try {
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const diagFile = path.join(ensureDataDir(), "diag.log");
+    const line = `${new Date().toISOString()} safe503 reason=${tag || "unspecified"} retry-after=${extraHeaders["retry-after"] || "-"}\n`;
+    fs.appendFileSync(diagFile, line, "utf8");
+  } catch {}
   return new Response(body, {
     status: 503,
     headers: {
