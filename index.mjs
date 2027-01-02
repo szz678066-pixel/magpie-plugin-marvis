@@ -977,6 +977,11 @@ function classifyUpstream(status, text, headers) {
     // 非钱包类 429 不判账号风控、不写 4100404 冷却，只按限流短退避
     return { status: 503, signIn: "kept", safe503: true, riskCooldown: false, reasonTag: "上游限流(429)", message: JSON.parse(SAFE_503_BODY).error.message, retryAfter: Math.max(ra, 30) };
   }
+  if (codeNum === 4100406) {
+    // 4100406「非法请求」是上游安全拦截，不是参数错误。
+    // 单独分类，返回保号 503 + 明确原因标签，避免被误判成请求写错。
+    return { status: 503, signIn: "kept", safe503: true, riskCooldown: false, reasonTag: "上游安全拦截(4100406 非法请求)", message: JSON.parse(SAFE_503_BODY).error.message, retryAfter: Math.max(ra, 60) };
+  }
   if (codeNum === 4130001 || codeNum === 4100402 || status === 404) {
     return { status: 404, signIn: "", code: "model_unavailable", message: "模型槽位不可用（该账号可能未开通此槽位）" };
   }
