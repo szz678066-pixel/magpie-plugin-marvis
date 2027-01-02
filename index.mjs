@@ -836,6 +836,17 @@ function activeRiskCooldown(a) {
     }
     return { key: k, remainingMs: rec.until - now, rec };
   }
+  // 短退避键：edge gate 5xx/403/429 的 503 冷却，退避期内也挡请求，避免连续硬撞上游
+  const f = accountFields(a || {});
+  const shortKey = `short:${f.openid || f.guid || "default"}`;
+  const srec = riskCooldowns.get(shortKey);
+  if (srec) {
+    if (srec.until <= now) {
+      riskCooldowns.delete(shortKey);
+    } else {
+      return { key: shortKey, remainingMs: srec.until - now, rec: srec };
+    }
+  }
   return null;
 }
 function riskCooldownKeys(a) {
@@ -2027,6 +2038,19 @@ export default function MarvisPlugin(input = {}) {
     const ci = classifyUpstream(infoRes.status, infoRes.text, infoRes.headers);
     if (ci.safe503) {
       const ra = ci.retryAfter !== undefined ? { "retry-after": String(ci.retryAfter) } : {};
+      // 对 edge gate 5xx/403/429 的 503 加短退避冷却（30-60s），避免连续硬撞上游加重风控。
+      // 与 4100404 的长冷却（5-60 分钟）分开：这里用独立的短退避键，只记退避时长，不升级风控等级。
+      if (!ci.riskCooldown) {
+        try {
+          const cdMs = ci.retryAfter ? ci.retryAfter * 1000 : 45_000;
+          const shortKey = `short:${accountFields(account).openid || accountFields(account).guid || "default"}`;
+          const shortUntil = Date.now() + cdMs;
+          if (!riskCooldowns.get(shortKey) || riskCooldowns.get(shortKey).until < shortUntil) {
+            riskCooldowns.set(shortKey, { until: shortUntil, level: 0 });
+            savePersistedCooldowns();
+          }
+        } catch {}
+      }
       return safeGate503(ra, ci.reasonTag || `上游返回 HTTP ${infoRes.status}`);
     }
     const extra = {};
