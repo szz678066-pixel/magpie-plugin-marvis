@@ -333,6 +333,39 @@ function mintUskey(qimei36, busInfo, opts = {}) {
   randomBytes(8).copy(tlv, 114);
   buildWeekJson(sec).copy(tlv, 189);
 
+  // 用真实设备身份替换 TLV 里写死的假指纹：假 GUID / 假 qimei / 假 CPU 名都会被上游检测到
+  const dev = opts.device;
+  if (dev) {
+    // 替换假 GUID（"123456789abcdef012345673000deadbeef"，18 字节）为真实 devGuid
+    const fakeGuid = Buffer.from("123456789abcdef012345673000deadbeef", "ascii");
+    const realGuid = Buffer.from(String(dev.devGuid || "").toUpperCase(), "ascii");
+    if (realGuid.length === fakeGuid.length) {
+      let idx = tlv.indexOf(fakeGuid);
+      while (idx !== -1) {
+        realGuid.copy(tlv, idx);
+        idx = tlv.indexOf(fakeGuid, idx + 1);
+      }
+    }
+    // 替换假 qimei（"d41d8cd98f00b204e9800998ecf8427e"，MD5 of empty string）为真实 qimei36
+    // 注意：qimei36 已经在 offset 47 和 152 写入了，但 TLV 模板里可能还有残留的假值
+    const fakeQimei = Buffer.from("d41d8cd98f00b204e9800998ecf8427e", "ascii");
+    let qidx = tlv.indexOf(fakeQimei);
+    while (qidx !== -1) {
+      qb.copy(tlv, qidx);
+      qidx = tlv.indexOf(fakeQimei, qidx + 1);
+    }
+    // 替换假 CPU 名（"Programming" = 5047616d696e67）为真实 CPU 名
+    const fakeCpu = Buffer.from("Programming", "ascii");
+    const realCpu = Buffer.from(String(dev.cpu || ""), "ascii");
+    if (realCpu.length <= fakeCpu.length) {
+      let cidx = tlv.indexOf(fakeCpu);
+      while (cidx !== -1) {
+        realCpu.copy(tlv, cidx);
+        cidx = tlv.indexOf(fakeCpu, cidx + 1);
+      }
+    }
+  }
+
   const head = randomBytes(8);
   head[0] = (head[0] & 0xf8) | 0x06;
   const stream = Buffer.concat([head, Buffer.from([0x5a]), tlv, Buffer.alloc(7)]);
@@ -699,7 +732,9 @@ async function llmHeaders(a, model, signal) {
   // 每次请求都实时申请全新 qimei36 并现签 uskey；出票失败直接抛错，绝不发随机票撞风控。
   const qimei36 = await requestQimei36(f.guid, signal, f.openid, { forceFresh: true });
   if (!/^[0-9a-f]{36}$/i.test(qimei36)) throw new Error("Marvis qimei36 申请结果非法");
-  const uskey = mintUskey(qimei36, busInfo, { openid: f.openid });
+  // 用本账号持久化的真实设备身份替换 TLV 里写死的假指纹，避免被上游检测为异常设备
+  const device = deviceProfileFor(f.guid, f.openid);
+  const uskey = mintUskey(qimei36, busInfo, { openid: f.openid, device });
   if (!uskey || uskey.length !== 504) throw new Error("Marvis uskey 出票失败");
   // agent_chat 官方 11 键固定插入顺序，紧凑 JSON 无空格
   const extObj = {
